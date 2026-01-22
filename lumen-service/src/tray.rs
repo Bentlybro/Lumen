@@ -2,8 +2,8 @@ use anyhow::Result;
 use log::info;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIconBuilder};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, TrayIconBuilder, TrayIconEvent};
 
 /// Shared status for the tray
 pub struct TrayStatus {
@@ -117,6 +117,93 @@ fn kill_lumen_ui() {
     let _ = Command::new("pkill").arg("lumen-ui").output();
 }
 
+/// Check if Lumen is set to start with Windows
+#[cfg(windows)]
+fn is_startup_enabled() -> bool {
+    use winreg::enums::*;
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok(key) = hkcu.open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Run") {
+        key.get_value::<String, _>("Lumen").is_ok()
+    } else {
+        false
+    }
+}
+
+#[cfg(not(windows))]
+fn is_startup_enabled() -> bool {
+    false
+}
+
+/// Enable or disable starting with Windows
+#[cfg(windows)]
+fn set_startup_enabled(enabled: bool) {
+    use winreg::enums::*;
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok(key) = hkcu.open_subkey_with_flags(
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+        KEY_SET_VALUE | KEY_QUERY_VALUE,
+    ) {
+        if enabled {
+            // Get path to lumen-ui.exe
+            if let Ok(exe_path) = std::env::current_exe() {
+                if let Some(exe_dir) = exe_path.parent() {
+                    let ui_path = exe_dir.join("lumen-ui.exe");
+                    if ui_path.exists() {
+                        let _ = key.set_value("Lumen", &ui_path.to_string_lossy().to_string());
+                        info!("Added Lumen to startup");
+                    }
+                }
+            }
+        } else {
+            let _ = key.delete_value("Lumen");
+            info!("Removed Lumen from startup");
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn set_startup_enabled(_enabled: bool) {
+    // Not implemented for non-Windows
+}
+
+/// Launch lumen-ui
+#[cfg(windows)]
+fn launch_lumen_ui() {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    const DETACHED_PROCESS: u32 = 0x00000008;
+
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            let ui_path = exe_dir.join("lumen-ui.exe");
+            if ui_path.exists() {
+                let _ = Command::new(&ui_path)
+                    .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+                    .spawn();
+                info!("Launched lumen-ui");
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn launch_lumen_ui() {
+    use std::process::Command;
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            let ui_path = exe_dir.join("lumen-ui");
+            if ui_path.exists() {
+                let _ = Command::new(&ui_path).spawn();
+            }
+        }
+    }
+}
+
 /// Run the system tray
 pub fn run_tray(running: Arc<AtomicBool>, status: Arc<TrayStatus>) -> Result<()> {
     // Create menu
@@ -127,13 +214,16 @@ pub fn run_tray(running: Arc<AtomicBool>, status: Arc<TrayStatus>) -> Result<()>
     menu.append(&PredefinedMenuItem::separator())?;
 
     let reindex_item = MenuItem::new("Reindex Now", true, None);
+    let startup_item = CheckMenuItem::new("Start with Windows", true, is_startup_enabled(), None);
     let quit_all_item = MenuItem::new("Quit Lumen", true, None);
 
     menu.append(&reindex_item)?;
+    menu.append(&startup_item)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&quit_all_item)?;
 
     let reindex_id = reindex_item.id().clone();
+    let startup_id = startup_item.id().clone();
     let quit_all_id = quit_all_item.id().clone();
 
     // Create tray icon
@@ -148,6 +238,7 @@ pub fn run_tray(running: Arc<AtomicBool>, status: Arc<TrayStatus>) -> Result<()>
 
     // Event loop
     let menu_channel = MenuEvent::receiver();
+    let tray_channel = TrayIconEvent::receiver();
     let mut last_tooltip = String::new();
 
     loop {
@@ -169,6 +260,15 @@ pub fn run_tray(running: Arc<AtomicBool>, status: Arc<TrayStatus>) -> Result<()>
             last_tooltip = new_tooltip;
         }
 
+        // Handle tray icon double-click
+        if let Ok(event) = tray_channel.try_recv() {
+            if let TrayIconEvent::DoubleClick { .. } = event {
+                info!("Tray double-clicked, launching UI");
+                launch_lumen_ui();
+            }
+        }
+
+        // Handle menu events
         if let Ok(event) = menu_channel.recv_timeout(std::time::Duration::from_millis(100)) {
             if event.id == reindex_id {
                 info!("Reindex requested");
@@ -183,6 +283,10 @@ pub fn run_tray(running: Arc<AtomicBool>, status: Arc<TrayStatus>) -> Result<()>
                     }
                 }
                 status.set_indexing(false);
+            } else if event.id == startup_id {
+                let new_state = startup_item.is_checked();
+                info!("Startup toggled: {}", new_state);
+                set_startup_enabled(new_state);
             } else if event.id == quit_all_id {
                 info!("Quit All requested");
                 kill_lumen_ui();

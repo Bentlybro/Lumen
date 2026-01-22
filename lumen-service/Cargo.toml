@@ -21,6 +21,7 @@ chrono = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3", features = ["winuser", "shellapi"] }
+winreg = { workspace = true }
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"

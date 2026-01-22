@@ -29,6 +29,7 @@ image = { version = "0.25", default-features = false, features = ["ico", "png"] 
 tray-icon = "0.19"
 walkdir = "2"
 lnk = "0.5"
+winreg = "0.52"
 
 # Search
 nucleo = "0.5"
