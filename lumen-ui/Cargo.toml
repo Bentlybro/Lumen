@@ -18,7 +18,7 @@ env_logger = { workspace = true }
 image = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-winapi = { version = "0.3", features = ["winuser", "shellapi"] }
+winapi = { version = "0.3", features = ["winuser", "shellapi", "processthreadsapi", "psapi", "handleapi", "winnt", "minwindef"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"

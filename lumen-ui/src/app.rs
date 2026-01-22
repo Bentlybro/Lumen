@@ -1,11 +1,17 @@
 use eframe::egui::{self, Key, RichText};
 use log::{error, info};
-use lumen_core::{Database, SearchEngine, SearchResult};
+use lumen_core::{Database, ItemType, SearchEngine, SearchResult};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
 const MAX_RESULTS: usize = 8;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 pub struct LumenApp {
     search_query: String,
@@ -17,6 +23,7 @@ pub struct LumenApp {
     toggle_requested: Arc<AtomicBool>,
     focus_search: bool,
     first_frame: bool,
+    pending_launch: bool,
 }
 
 impl LumenApp {
@@ -46,6 +53,7 @@ impl LumenApp {
             toggle_requested,
             focus_search: true,
             first_frame: true,
+            pending_launch: false,
         }
     }
 
@@ -68,32 +76,115 @@ impl LumenApp {
 
     fn launch_selected(&mut self) {
         if let Some(result) = self.results.get(self.selected_index) {
-            let path = &result.item.path;
+            let path = result.item.path.clone();
+            let name = result.item.name.clone();
+            let item_type = result.item.item_type;
+
             info!("Launching: {}", path);
 
             // Record launch in database
             if let Some(ref db) = self.db {
-                if let Err(e) = db.record_launch(path) {
+                if let Err(e) = db.record_launch(&path) {
                     error!("Failed to record launch: {}", e);
                 }
             }
 
-            // Launch the application
+            // For apps, try to focus existing window first
             #[cfg(windows)]
             {
+                if item_type == ItemType::App {
+                    if Self::try_focus_existing_window(&name) {
+                        info!("Focused existing window for: {}", name);
+                        self.hide();
+                        return;
+                    }
+                }
+
+                // Launch new instance
                 let _ = Command::new("cmd")
-                    .args(["/C", "start", "", path])
+                    .args(["/C", "start", "", &path])
+                    .creation_flags(CREATE_NO_WINDOW)
                     .spawn();
             }
 
             #[cfg(not(windows))]
             {
-                let _ = Command::new("xdg-open").arg(path).spawn();
+                let _ = Command::new("xdg-open").arg(&path).spawn();
             }
 
-            // Hide window after launch
             self.hide();
         }
+    }
+
+    #[cfg(windows)]
+    fn try_focus_existing_window(app_name: &str) -> bool {
+        // Common app name mappings
+        let search_terms: Vec<&str> = match app_name.to_lowercase().as_str() {
+            "notepad" => vec!["Notepad"],
+            "calculator" => vec!["Calculator"],
+            "claude" => vec!["Claude"],
+            "discord" => vec!["Discord"],
+            "spotify" => vec!["Spotify"],
+            "chrome" | "google chrome" => vec!["Chrome", "Google Chrome"],
+            "firefox" => vec!["Firefox", "Mozilla Firefox"],
+            "code" | "visual studio code" => vec!["Visual Studio Code"],
+            "explorer" | "file explorer" => vec!["File Explorer"],
+            _ => vec![app_name],
+        };
+
+        unsafe {
+            use winapi::um::winuser::{
+                EnumWindows, GetWindowTextW, IsWindowVisible, SetForegroundWindow,
+                ShowWindow, SW_RESTORE,
+            };
+            use winapi::shared::windef::HWND;
+            use winapi::shared::minwindef::{BOOL, LPARAM, TRUE, FALSE};
+
+            struct SearchData {
+                search_terms: Vec<String>,
+                found_hwnd: HWND,
+            }
+
+            unsafe extern "system" fn enum_callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
+                let data = &mut *(lparam as *mut SearchData);
+
+                if IsWindowVisible(hwnd) == 0 {
+                    return TRUE;
+                }
+
+                // Get window title
+                let mut title: [u16; 512] = [0; 512];
+                let len = GetWindowTextW(hwnd, title.as_mut_ptr(), 512);
+                if len > 0 {
+                    let title_str = String::from_utf16_lossy(&title[..len as usize]);
+                    let title_lower = title_str.to_lowercase();
+
+                    for term in &data.search_terms {
+                        if title_lower.contains(&term.to_lowercase()) {
+                            data.found_hwnd = hwnd;
+                            return FALSE; // Stop enumeration
+                        }
+                    }
+                }
+
+                TRUE // Continue enumeration
+            }
+
+            let mut data = SearchData {
+                search_terms: search_terms.iter().map(|s| s.to_string()).collect(),
+                found_hwnd: std::ptr::null_mut(),
+            };
+
+            EnumWindows(Some(enum_callback), &mut data as *mut _ as LPARAM);
+
+            if !data.found_hwnd.is_null() {
+                ShowWindow(data.found_hwnd, SW_RESTORE);
+                SetForegroundWindow(data.found_hwnd);
+                return true;
+            }
+        }
+
+        false
     }
 
     fn hide(&mut self) {
@@ -142,22 +233,31 @@ impl LumenApp {
             if response.changed() {
                 self.perform_search();
             }
-
-            if response.has_focus() {
-                ctx.input(|i| {
-                    if i.key_pressed(Key::ArrowDown) {
-                        if !self.results.is_empty() {
-                            self.selected_index =
-                                (self.selected_index + 1).min(self.results.len() - 1);
-                        }
-                    } else if i.key_pressed(Key::ArrowUp) {
-                        self.selected_index = self.selected_index.saturating_sub(1);
-                    } else if i.key_pressed(Key::Enter) {
-                        self.launch_selected();
-                    }
-                });
-            }
         });
+
+        // Handle keyboard AFTER text edit - capture key states
+        let (arrow_down, arrow_up, enter, tab, shift_tab) = ctx.input(|i| {
+            (
+                i.key_pressed(Key::ArrowDown),
+                i.key_pressed(Key::ArrowUp),
+                i.key_pressed(Key::Enter),
+                i.key_pressed(Key::Tab) && !i.modifiers.shift,
+                i.key_pressed(Key::Tab) && i.modifiers.shift,
+            )
+        });
+
+        // Apply navigation
+        if !self.results.is_empty() {
+            if arrow_down || tab {
+                self.selected_index = (self.selected_index + 1).min(self.results.len() - 1);
+            }
+            if arrow_up || shift_tab {
+                self.selected_index = self.selected_index.saturating_sub(1);
+            }
+            if enter {
+                self.pending_launch = true;
+            }
+        }
 
         ui.add_space(12.0);
         ui.add(egui::Separator::default().horizontal());
@@ -189,6 +289,11 @@ impl LumenApp {
                         let is_selected = index == self.selected_index;
                         let response = ui.add(ResultItem::new(result, is_selected));
 
+                        // Scroll to selected item when navigating with keyboard
+                        if is_selected {
+                            response.scroll_to_me(Some(egui::Align::Center));
+                        }
+
                         if response.clicked() {
                             clicked_index = Some(index);
                         }
@@ -200,7 +305,7 @@ impl LumenApp {
 
             if let Some(index) = clicked_index {
                 self.selected_index = index;
-                self.launch_selected();
+                self.pending_launch = true;
             } else if let Some(index) = hovered_index {
                 self.selected_index = index;
             }
@@ -233,23 +338,29 @@ impl eframe::App for LumenApp {
             return;
         }
 
-        ctx.input(|i| {
-            if i.key_pressed(Key::Escape) {
-                self.hide();
-            }
-        });
+        // Handle Escape
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.hide();
+            return;
+        }
 
-        // Main panel - semi-transparent, no border
+        // Main panel
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
                     .fill(egui::Color32::from_rgba_unmultiplied(25, 25, 30, 210))
                     .inner_margin(20.0)
-                    .rounding(0.0), // No rounding to avoid corner issues
+                    .rounding(0.0),
             )
             .show(ctx, |ui| {
                 self.draw_content(ui, ctx);
             });
+
+        // Handle pending launch after UI is drawn
+        if self.pending_launch {
+            self.pending_launch = false;
+            self.launch_selected();
+        }
     }
 }
 

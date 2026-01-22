@@ -8,10 +8,18 @@ use walkdir::WalkDir;
 /// File extensions to exclude from indexing
 const EXCLUDED_EXTENSIONS: &[&str] = &[
     "dll", "sys", "ini", "log", "tmp", "bak", "cache", "dat", "db", "pdb", "lib", "obj", "o",
+    "lock", "gitignore", "gitattributes", "DS_Store", "thumbs",
 ];
 
 /// File extensions for applications
 const APP_EXTENSIONS: &[&str] = &["exe", "lnk", "msc", "bat", "cmd", "ps1"];
+
+/// Folders to skip during indexing
+const EXCLUDED_FOLDERS: &[&str] = &[
+    "node_modules", ".git", ".svn", "__pycache__", ".cache", "cache",
+    "AppData", "Application Data", "$Recycle.Bin", "Windows",
+    ".vscode", ".idea", "target", "build", "dist", "bin", "obj",
+];
 
 /// Run the indexer and return the number of items indexed
 pub fn run_indexer(db: &Database) -> Result<usize> {
@@ -20,6 +28,9 @@ pub fn run_indexer(db: &Database) -> Result<usize> {
 
     // Index Start Menu shortcuts (apps)
     indexed_count += index_start_menu(db)?;
+
+    // Index common app install locations
+    indexed_count += index_installed_apps(db)?;
 
     // Index user directories (files)
     indexed_count += index_user_files(db)?;
@@ -86,6 +97,101 @@ fn get_start_menu_paths() -> Vec<PathBuf> {
     paths
 }
 
+/// Index installed applications in common locations
+fn index_installed_apps(db: &Database) -> Result<usize> {
+    let mut count = 0;
+
+    // Common app install paths
+    let app_paths: Vec<PathBuf> = vec![
+        PathBuf::from("C:\\Program Files"),
+        PathBuf::from("C:\\Program Files (x86)"),
+    ];
+
+    // Also check user's local app data
+    if let Some(localappdata) = std::env::var_os("LOCALAPPDATA") {
+        let local = PathBuf::from(&localappdata);
+
+        // Common user-installed app locations
+        let user_app_dirs = vec![
+            local.join("Programs"),
+            local.join("Discord"),
+            local.join("Spotify"),
+            local.join("slack"),
+            local.join("Microsoft\\WindowsApps"),
+        ];
+
+        for dir in user_app_dirs {
+            if dir.exists() {
+                count += index_app_directory(db, &dir, 3)?;
+            }
+        }
+    }
+
+    // Scan Program Files (limited depth to find main executables)
+    for app_path in app_paths {
+        if app_path.exists() {
+            count += index_app_directory(db, &app_path, 2)?;
+        }
+    }
+
+    info!("Indexed {} installed apps", count);
+    Ok(count)
+}
+
+/// Index executables in an app directory
+fn index_app_directory(db: &Database, dir: &Path, max_depth: usize) -> Result<usize> {
+    let mut count = 0;
+
+    for entry in WalkDir::new(dir)
+        .max_depth(max_depth)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            // Skip excluded folders
+            if let Some(name) = e.file_name().to_str() {
+                !EXCLUDED_FOLDERS.iter().any(|f| name.eq_ignore_ascii_case(f))
+            } else {
+                true
+            }
+        })
+        .filter_map(|e| e.ok())
+    {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+
+        if let Some(ext) = path.extension() {
+            let ext_str = ext.to_str().unwrap_or("").to_lowercase();
+            if ext_str == "exe" {
+                let name = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_string());
+
+                if let Some(name) = name {
+                    // Skip uninstallers and updaters
+                    let name_lower = name.to_lowercase();
+                    if name_lower.contains("uninstall")
+                        || name_lower.contains("update")
+                        || name_lower.contains("setup")
+                        || name_lower.contains("installer")
+                    {
+                        continue;
+                    }
+
+                    let item = IndexedItem::new_app(name, path.to_string_lossy().to_string());
+                    if db.upsert_item(&item).is_ok() {
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(count)
+}
+
 /// Process a Start Menu item (shortcut)
 fn process_start_menu_item(path: &Path) -> Option<IndexedItem> {
     let ext = path.extension()?.to_str()?.to_lowercase();
@@ -143,7 +249,7 @@ fn process_start_menu_item(path: &Path) -> Option<IndexedItem> {
     None
 }
 
-/// Index user files (Documents, Downloads, Desktop)
+/// Index user files (Documents, Downloads, Desktop, and more)
 fn index_user_files(db: &Database) -> Result<usize> {
     let mut count = 0;
 
@@ -151,18 +257,30 @@ fn index_user_files(db: &Database) -> Result<usize> {
         let userprofile = PathBuf::from(userprofile);
 
         // Desktop (excluding .lnk which are apps)
-        count += index_directory(
-            db,
-            &userprofile.join("Desktop"),
-            1, // depth
-            &["lnk"],
-        )?;
+        count += index_directory(db, &userprofile.join("Desktop"), 2, &["lnk"])?;
 
-        // Documents (top 2 levels)
-        count += index_directory(db, &userprofile.join("Documents"), 2, &[])?;
+        // Documents (deeper scan)
+        count += index_directory(db, &userprofile.join("Documents"), 4, &[])?;
 
-        // Downloads (top 1 level)
-        count += index_directory(db, &userprofile.join("Downloads"), 1, &[])?;
+        // Downloads
+        count += index_directory(db, &userprofile.join("Downloads"), 2, &[])?;
+
+        // Pictures
+        count += index_directory(db, &userprofile.join("Pictures"), 3, &[])?;
+
+        // Videos
+        count += index_directory(db, &userprofile.join("Videos"), 2, &[])?;
+
+        // Music
+        count += index_directory(db, &userprofile.join("Music"), 2, &[])?;
+
+        // Common project directories
+        for proj_dir in &["Projects", "Code", "Development", "dev", "repos", "src"] {
+            let proj_path = userprofile.join(proj_dir);
+            if proj_path.exists() {
+                count += index_directory(db, &proj_path, 3, &[])?;
+            }
+        }
     }
 
     info!("Indexed {} user files", count);
@@ -187,6 +305,14 @@ fn index_directory(
         .max_depth(max_depth)
         .follow_links(false)
         .into_iter()
+        .filter_entry(|e| {
+            // Skip excluded folders
+            if let Some(name) = e.file_name().to_str() {
+                !EXCLUDED_FOLDERS.iter().any(|f| name.eq_ignore_ascii_case(f))
+            } else {
+                true
+            }
+        })
         .filter_map(|e| e.ok())
     {
         let path = entry.path();

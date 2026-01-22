@@ -7,13 +7,25 @@ use app::LumenApp;
 use eframe::egui;
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use log::info;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+#[cfg(windows)]
+const DETACHED_PROCESS: u32 = 0x00000008;
 
 fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     info!("Lumen UI starting...");
+
+    // Start lumen-service in the background
+    start_service();
 
     // Set up global hotkey manager
     let hotkey_manager = GlobalHotKeyManager::new()?;
@@ -93,4 +105,55 @@ fn setup_style(ctx: &egui::Context) {
     style.visuals.widgets.active.bg_fill = egui::Color32::from_gray(70);
 
     ctx.set_style(style);
+}
+
+/// Start lumen-service.exe in the background if not already running
+fn start_service() {
+    // Get the path to the current executable
+    let current_exe = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(e) => {
+            info!("Could not get current exe path: {}", e);
+            return;
+        }
+    };
+
+    // Get the directory containing the executable
+    let exe_dir = match current_exe.parent() {
+        Some(dir) => dir,
+        None => {
+            info!("Could not get exe directory");
+            return;
+        }
+    };
+
+    // Build path to lumen-service
+    let service_path = exe_dir.join("lumen-service.exe");
+
+    if !service_path.exists() {
+        info!("lumen-service.exe not found at {:?}", service_path);
+        return;
+    }
+
+    info!("Starting lumen-service from {:?}", service_path);
+
+    // Start the service in the background
+    #[cfg(windows)]
+    {
+        match Command::new(&service_path)
+            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+            .spawn()
+        {
+            Ok(_) => info!("lumen-service started successfully"),
+            Err(e) => info!("Failed to start lumen-service: {}", e),
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        match Command::new(&service_path).spawn() {
+            Ok(_) => info!("lumen-service started successfully"),
+            Err(e) => info!("Failed to start lumen-service: {}", e),
+        }
+    }
 }
