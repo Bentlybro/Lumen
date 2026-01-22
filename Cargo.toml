@@ -33,3 +33,6 @@ lnk = "0.5"
 # Search
 nucleo = "0.5"
 nucleo-matcher = "0.3"
+
+# Calculator
+meval = "0.2"

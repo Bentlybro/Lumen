@@ -66,6 +66,7 @@ impl SearchEngine {
 
         let mut results: Vec<SearchResult> = Vec::new();
         let mut haystack_buf = Vec::new();
+        let mut indices_buf = Vec::new();
 
         for item in items {
             // Build searchable text: name + keywords
@@ -79,8 +80,20 @@ impl SearchEngine {
             let haystack = Utf32Str::new(&searchable, &mut haystack_buf);
 
             if let Some(base_score) = pattern.score(haystack, &mut self.matcher) {
+                // Get match indices
+                indices_buf.clear();
+                pattern.indices(haystack, &mut self.matcher, &mut indices_buf);
+
+                // Filter indices to only those within the name (not keywords)
+                let name_len = item.name.chars().count();
+                let match_indices: Vec<usize> = indices_buf
+                    .iter()
+                    .map(|&i| i as usize)
+                    .filter(|&i| i < name_len)
+                    .collect();
+
                 let final_score = self.calculate_score(base_score as u32, query, item);
-                results.push(SearchResult::new(item.clone(), final_score));
+                results.push(SearchResult::with_matches(item.clone(), final_score, match_indices));
             }
         }
 

@@ -68,15 +68,21 @@ impl IndexedItem {
     }
 }
 
-/// A search result with score
+/// A search result with score and match positions
 #[derive(Debug, Clone)]
 pub struct SearchResult {
     pub item: IndexedItem,
     pub score: u32,
+    /// Indices of matched characters in the item name
+    pub match_indices: Vec<usize>,
 }
 
 impl SearchResult {
     pub fn new(item: IndexedItem, score: u32) -> Self {
-        Self { item, score }
+        Self { item, score, match_indices: Vec::new() }
+    }
+
+    pub fn with_matches(item: IndexedItem, score: u32, match_indices: Vec<usize>) -> Self {
+        Self { item, score, match_indices }
     }
 }

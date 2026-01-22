@@ -41,6 +41,10 @@ pub fn run_indexer(db: &Database) -> Result<usize> {
         info!("Removed {} stale items", stale_count);
     }
 
+    // Save the last indexed time
+    let end_time = chrono::Utc::now().timestamp();
+    let _ = db.set_last_indexed_time(end_time);
+
     Ok(indexed_count)
 }
 

@@ -1,6 +1,6 @@
 use anyhow::Result;
 use log::info;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIconBuilder};
@@ -9,6 +9,7 @@ use tray_icon::{Icon, TrayIconBuilder};
 pub struct TrayStatus {
     pub indexed_count: AtomicUsize,
     pub is_indexing: AtomicBool,
+    pub last_indexed_time: AtomicI64,
 }
 
 impl TrayStatus {
@@ -16,6 +17,7 @@ impl TrayStatus {
         Self {
             indexed_count: AtomicUsize::new(0),
             is_indexing: AtomicBool::new(false),
+            last_indexed_time: AtomicI64::new(0),
         }
     }
 
@@ -25,16 +27,41 @@ impl TrayStatus {
 
     pub fn set_count(&self, count: usize) {
         self.indexed_count.store(count, Ordering::SeqCst);
+        self.last_indexed_time.store(chrono::Utc::now().timestamp(), Ordering::SeqCst);
+    }
+
+    fn format_relative_time(timestamp: i64) -> String {
+        let now = chrono::Utc::now().timestamp();
+        let diff = now - timestamp;
+
+        if diff < 60 {
+            "just now".to_string()
+        } else if diff < 3600 {
+            let mins = diff / 60;
+            format!("{} min ago", mins)
+        } else if diff < 86400 {
+            let hours = diff / 3600;
+            format!("{} hr ago", hours)
+        } else {
+            let days = diff / 86400;
+            format!("{} day ago", days)
+        }
     }
 
     pub fn get_tooltip(&self) -> String {
         let count = self.indexed_count.load(Ordering::SeqCst);
         let indexing = self.is_indexing.load(Ordering::SeqCst);
+        let last_time = self.last_indexed_time.load(Ordering::SeqCst);
 
         if indexing {
             format!("Lumen - Indexing... ({} items)\nPress Ctrl+Space to search", count)
         } else if count > 0 {
-            format!("Lumen - {} items indexed\nPress Ctrl+Space to search", count)
+            let time_str = if last_time > 0 {
+                format!(" ({})", Self::format_relative_time(last_time))
+            } else {
+                String::new()
+            };
+            format!("Lumen - {} items indexed{}\nPress Ctrl+Space to search", count, time_str)
         } else {
             "Lumen - Press Ctrl+Space to search".to_string()
         }

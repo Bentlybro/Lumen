@@ -48,6 +48,11 @@ impl Database {
                 keywords TEXT
             );
 
+            CREATE TABLE IF NOT EXISTS metadata (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_items_name ON items(name);
             CREATE INDEX IF NOT EXISTS idx_items_launch_count ON items(launch_count DESC);
             "#,
@@ -189,5 +194,41 @@ impl Database {
             .conn
             .query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))?;
         Ok(count as usize)
+    }
+
+    /// Set a metadata value
+    pub fn set_metadata(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO metadata (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Get a metadata value
+    pub fn get_metadata(&self, key: &str) -> Result<Option<String>> {
+        let value = self
+            .conn
+            .query_row(
+                "SELECT value FROM metadata WHERE key = ?1",
+                [key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(value)
+    }
+
+    /// Set the last indexed timestamp
+    pub fn set_last_indexed_time(&self, timestamp: i64) -> Result<()> {
+        self.set_metadata("last_indexed_time", &timestamp.to_string())
+    }
+
+    /// Get the last indexed timestamp
+    pub fn get_last_indexed_time(&self) -> Result<Option<i64>> {
+        match self.get_metadata("last_indexed_time")? {
+            Some(s) => Ok(s.parse().ok()),
+            None => Ok(None),
+        }
     }
 }

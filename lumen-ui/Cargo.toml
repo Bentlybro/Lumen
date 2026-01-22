@@ -16,6 +16,8 @@ anyhow = { workspace = true }
 log = { workspace = true }
 env_logger = { workspace = true }
 image = { workspace = true }
+chrono = { workspace = true }
+meval = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 winapi = { version = "0.3", features = ["winuser", "shellapi", "processthreadsapi", "psapi", "handleapi", "winnt", "minwindef"] }

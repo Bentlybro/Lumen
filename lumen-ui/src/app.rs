@@ -13,6 +13,59 @@ const MAX_RESULTS: usize = 8;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+/// Format a timestamp as relative time (e.g., "2 min ago")
+fn format_relative_time(timestamp: i64) -> String {
+    let now = chrono::Utc::now().timestamp();
+    let diff = now - timestamp;
+
+    if diff < 60 {
+        "just now".to_string()
+    } else if diff < 3600 {
+        let mins = diff / 60;
+        format!("{} min ago", mins)
+    } else if diff < 86400 {
+        let hours = diff / 3600;
+        format!("{} hr ago", hours)
+    } else {
+        let days = diff / 86400;
+        format!("{} day ago", days)
+    }
+}
+
+/// Try to evaluate a math expression
+fn try_eval_math(query: &str) -> Option<String> {
+    // Skip if it looks like a search query (has letters that aren't math functions)
+    let query_trimmed = query.trim();
+    if query_trimmed.is_empty() {
+        return None;
+    }
+
+    // Check if it contains math-like characters
+    let has_math_chars = query_trimmed.chars().any(|c| {
+        matches!(c, '+' | '-' | '*' | '/' | '^' | '(' | ')' | '.')
+    }) || query_trimmed.contains("sqrt") || query_trimmed.contains("sin")
+        || query_trimmed.contains("cos") || query_trimmed.contains("tan")
+        || query_trimmed.contains("log") || query_trimmed.contains("ln")
+        || query_trimmed.contains("pi") || query_trimmed.contains("abs");
+
+    if !has_math_chars {
+        return None;
+    }
+
+    // Try to evaluate
+    match meval::eval_str(query_trimmed) {
+        Ok(result) => {
+            // Format nicely - avoid showing tiny floating point errors
+            if (result - result.round()).abs() < 1e-10 {
+                Some(format!("= {}", result.round() as i64))
+            } else {
+                Some(format!("= {:.6}", result).trim_end_matches('0').trim_end_matches('.').to_string())
+            }
+        }
+        Err(_) => None,
+    }
+}
+
 pub struct LumenApp {
     search_query: String,
     results: Vec<SearchResult>,
@@ -24,6 +77,9 @@ pub struct LumenApp {
     focus_search: bool,
     first_frame: bool,
     pending_launch: bool,
+    pending_open_folder: bool,
+    last_indexed_time: Option<i64>,
+    last_status_check: std::time::Instant,
 }
 
 impl LumenApp {
@@ -43,6 +99,8 @@ impl LumenApp {
             }
         };
 
+        let last_indexed_time = db.as_ref().and_then(|db| db.get_last_indexed_time().ok().flatten());
+
         Self {
             search_query: String::new(),
             results: Vec::new(),
@@ -54,6 +112,17 @@ impl LumenApp {
             focus_search: true,
             first_frame: true,
             pending_launch: false,
+            pending_open_folder: false,
+            last_indexed_time,
+            last_status_check: std::time::Instant::now(),
+        }
+    }
+
+    fn refresh_last_indexed_time(&mut self) {
+        if let Some(ref db) = self.db {
+            if let Ok(Some(time)) = db.get_last_indexed_time() {
+                self.last_indexed_time = Some(time);
+            }
         }
     }
 
@@ -113,6 +182,42 @@ impl LumenApp {
             }
 
             self.hide();
+        }
+    }
+
+    fn open_selected_folder(&mut self) {
+        if let Some(result) = self.results.get(self.selected_index) {
+            let path = std::path::Path::new(&result.item.path);
+            let folder = if path.is_file() {
+                path.parent().map(|p| p.to_string_lossy().to_string())
+            } else {
+                Some(result.item.path.clone())
+            };
+
+            if let Some(folder_path) = folder {
+                info!("Opening folder: {}", folder_path);
+
+                #[cfg(windows)]
+                {
+                    let _ = Command::new("explorer")
+                        .arg(&folder_path)
+                        .spawn();
+                }
+
+                #[cfg(not(windows))]
+                {
+                    let _ = Command::new("xdg-open").arg(&folder_path).spawn();
+                }
+
+                self.hide();
+            }
+        }
+    }
+
+    fn copy_selected_path(&self, ctx: &egui::Context) {
+        if let Some(result) = self.results.get(self.selected_index) {
+            ctx.copy_text(result.item.path.clone());
+            info!("Copied path to clipboard: {}", result.item.path);
         }
     }
 
@@ -211,19 +316,36 @@ impl LumenApp {
     }
 
     fn draw_content(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        // Search input
+        // Calculate available height for scroll area
+        let total_height = ui.available_height();
+        let hints_height = 24.0; // Space for hints at bottom
+        let header_height = 60.0; // Search bar + separator
+        let scroll_height = total_height - hints_height - header_height;
+
+        // Search input row with status
         ui.horizontal(|ui| {
             ui.add_space(4.0);
             ui.label(RichText::new("\u{1F50D}").size(18.0));
             ui.add_space(8.0);
 
             let response = ui.add_sized(
-                [ui.available_width() - 8.0, 32.0],
+                [ui.available_width() - 100.0, 32.0],
                 egui::TextEdit::singleline(&mut self.search_query)
                     .font(egui::TextStyle::Heading)
                     .hint_text("Type to search...")
                     .frame(false),
             );
+
+            // Show last indexed time on the right
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(time) = self.last_indexed_time {
+                    ui.label(
+                        RichText::new(format_relative_time(time))
+                            .color(egui::Color32::from_gray(100))
+                            .size(11.0),
+                    );
+                }
+            });
 
             if self.focus_search {
                 response.request_focus();
@@ -235,18 +357,32 @@ impl LumenApp {
             }
         });
 
+        // Show calculator result if applicable
+        if let Some(calc_result) = try_eval_math(&self.search_query) {
+            ui.horizontal(|ui| {
+                ui.add_space(36.0);
+                ui.label(
+                    RichText::new(calc_result)
+                        .color(egui::Color32::from_rgb(100, 200, 100))
+                        .size(16.0),
+                );
+            });
+        }
+
         // Handle keyboard AFTER text edit - capture key states
-        let (arrow_down, arrow_up, enter, tab, shift_tab) = ctx.input(|i| {
+        let (arrow_down, arrow_up, enter, ctrl_enter, ctrl_c, tab, shift_tab) = ctx.input(|i| {
             (
                 i.key_pressed(Key::ArrowDown),
                 i.key_pressed(Key::ArrowUp),
-                i.key_pressed(Key::Enter),
+                i.key_pressed(Key::Enter) && !i.modifiers.ctrl,
+                i.key_pressed(Key::Enter) && i.modifiers.ctrl,
+                i.key_pressed(Key::C) && i.modifiers.ctrl,
                 i.key_pressed(Key::Tab) && !i.modifiers.shift,
                 i.key_pressed(Key::Tab) && i.modifiers.shift,
             )
         });
 
-        // Apply navigation
+        // Apply navigation and actions
         if !self.results.is_empty() {
             if arrow_down || tab {
                 self.selected_index = (self.selected_index + 1).min(self.results.len() - 1);
@@ -257,13 +393,19 @@ impl LumenApp {
             if enter {
                 self.pending_launch = true;
             }
+            if ctrl_enter {
+                self.pending_open_folder = true;
+            }
+            if ctrl_c {
+                self.copy_selected_path(ctx);
+            }
         }
 
-        ui.add_space(12.0);
-        ui.add(egui::Separator::default().horizontal());
         ui.add_space(8.0);
+        ui.add(egui::Separator::default().horizontal());
+        ui.add_space(4.0);
 
-        // Results list
+        // Results list with fixed height
         if self.results.is_empty() {
             ui.vertical_centered(|ui| {
                 ui.add_space(40.0);
@@ -283,7 +425,8 @@ impl LumenApp {
             let mut hovered_index: Option<usize> = None;
 
             egui::ScrollArea::vertical()
-                .auto_shrink([false, true])
+                .max_height(scroll_height)
+                .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for (index, result) in self.results.iter().enumerate() {
                         let is_selected = index == self.selected_index;
@@ -310,6 +453,15 @@ impl LumenApp {
                 self.selected_index = index;
             }
         }
+
+        // Keyboard hints at the very bottom
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new("↑↓ Navigate  •  Enter Open  •  Ctrl+Enter Folder  •  Ctrl+C Copy  •  Esc Close")
+                    .color(egui::Color32::from_gray(90))
+                    .size(10.0),
+            );
+        });
     }
 }
 
@@ -320,6 +472,12 @@ impl eframe::App for LumenApp {
         if self.toggle_requested.swap(false, Ordering::SeqCst) {
             info!("Toggle requested");
             self.toggle_visibility();
+        }
+
+        // Periodically refresh the last indexed time (every 30 seconds)
+        if self.last_status_check.elapsed() > std::time::Duration::from_secs(30) {
+            self.refresh_last_indexed_time();
+            self.last_status_check = std::time::Instant::now();
         }
 
         let is_visible = self.visible.load(Ordering::SeqCst);
@@ -356,10 +514,14 @@ impl eframe::App for LumenApp {
                 self.draw_content(ui, ctx);
             });
 
-        // Handle pending launch after UI is drawn
+        // Handle pending actions after UI is drawn
         if self.pending_launch {
             self.pending_launch = false;
             self.launch_selected();
+        }
+        if self.pending_open_folder {
+            self.pending_open_folder = false;
+            self.open_selected_folder();
         }
     }
 }
@@ -378,6 +540,7 @@ impl<'a> ResultItem<'a> {
 impl egui::Widget for ResultItem<'_> {
     fn ui(self, ui: &mut egui::Ui) -> egui::Response {
         let item = &self.result.item;
+        let match_indices = &self.result.match_indices;
         let desired_size = egui::vec2(ui.available_width(), 48.0);
         let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::click());
 
@@ -411,14 +574,33 @@ impl egui::Widget for ResultItem<'_> {
                 egui::Color32::WHITE,
             );
 
-            let text_pos = rect.min + egui::vec2(56.0, 8.0);
-            ui.painter().text(
-                text_pos,
-                egui::Align2::LEFT_TOP,
-                &item.name,
-                egui::FontId::proportional(16.0),
-                egui::Color32::WHITE,
-            );
+            // Draw name with highlighted matches
+            let font_id = egui::FontId::proportional(16.0);
+            let normal_color = egui::Color32::WHITE;
+            let highlight_color = egui::Color32::from_rgb(255, 200, 100); // Orange/yellow highlight
+
+            let mut x_offset = 56.0;
+            let text_y = rect.min.y + 8.0;
+
+            for (i, ch) in item.name.chars().enumerate() {
+                let color = if match_indices.contains(&i) {
+                    highlight_color
+                } else {
+                    normal_color
+                };
+
+                let char_str = ch.to_string();
+                let galley = ui.painter().layout_no_wrap(char_str.clone(), font_id.clone(), color);
+                let char_width = galley.rect.width();
+
+                ui.painter().galley(
+                    egui::pos2(rect.min.x + x_offset, text_y),
+                    galley,
+                    color,
+                );
+
+                x_offset += char_width;
+            }
 
             let path_display = if item.path.len() > 70 {
                 format!("...{}", &item.path[item.path.len() - 67..])
