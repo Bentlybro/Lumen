@@ -1,0 +1,15 @@
+[package]
+name = "lumen-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rusqlite = { workspace = true }
+directories = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+log = { workspace = true }
+serde = { workspace = true }
+chrono = { workspace = true }
+nucleo = { workspace = true }
+nucleo-matcher = { workspace = true }

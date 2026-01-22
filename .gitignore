@@ -1,0 +1,8 @@
+/target
+Cargo.lock
+*.pdb
+*.exe
+.env
+.vscode/
+.idea/
+*.log

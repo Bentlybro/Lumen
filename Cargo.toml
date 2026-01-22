@@ -1,0 +1,35 @@
+[workspace]
+members = ["lumen-core", "lumen-service", "lumen-ui"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["Lumen Contributors"]
+license = "MIT"
+
+[workspace.dependencies]
+# Shared
+rusqlite = { version = "0.31", features = ["bundled"] }
+directories = "5"
+thiserror = "1"
+anyhow = "1"
+log = "0.4"
+env_logger = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+
+# UI
+eframe = { version = "0.29", default-features = false, features = ["glow", "default_fonts"] }
+global-hotkey = "0.6"
+image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+
+# Service
+tray-icon = "0.19"
+walkdir = "2"
+lnk = "0.5"
+
+# Search
+nucleo = "0.5"
+nucleo-matcher = "0.3"

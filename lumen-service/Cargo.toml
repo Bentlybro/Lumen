@@ -1,0 +1,26 @@
+[package]
+name = "lumen-service"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "lumen-service"
+path = "src/main.rs"
+
+[dependencies]
+lumen-core = { path = "../lumen-core" }
+tray-icon = { workspace = true }
+walkdir = { workspace = true }
+lnk = { workspace = true }
+directories = { workspace = true }
+anyhow = { workspace = true }
+log = { workspace = true }
+env_logger = { workspace = true }
+image = { workspace = true }
+chrono = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+winapi = { version = "0.3", features = ["winuser", "shellapi"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"

@@ -1,0 +1,24 @@
+[package]
+name = "lumen-ui"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "lumen-ui"
+path = "src/main.rs"
+
+[dependencies]
+lumen-core = { path = "../lumen-core" }
+eframe = { workspace = true }
+global-hotkey = { workspace = true }
+directories = { workspace = true }
+anyhow = { workspace = true }
+log = { workspace = true }
+env_logger = { workspace = true }
+image = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+winapi = { version = "0.3", features = ["winuser", "shellapi"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winres = "0.1"
