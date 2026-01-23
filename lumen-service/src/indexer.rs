@@ -39,34 +39,103 @@ const EXCLUDED_ROOT_FOLDERS: &[&str] = &[
     "Program Files", "Program Files (x86)", "Users",
 ];
 
-/// Run the indexer with optional live progress counter
+/// Run the indexer with optional live progress counter (incremental/smart mode)
 pub fn run_indexer_with_progress(db: &Database, progress: Option<Arc<AtomicUsize>>) -> Result<usize> {
     let start_time = chrono::Utc::now().timestamp();
+
+    // Start with existing count (don't reset to 0)
+    let existing_count = db.count_items().unwrap_or(0);
     let counter = progress.unwrap_or_else(|| Arc::new(AtomicUsize::new(0)));
+    counter.store(existing_count, Ordering::SeqCst);
+
+    // Track stats
+    let new_items = Arc::new(AtomicUsize::new(0));
+    let updated_items = Arc::new(AtomicUsize::new(0));
+    let skipped_items = Arc::new(AtomicUsize::new(0));
 
     // Index Start Menu shortcuts (apps)
-    index_start_menu(db, &counter)?;
+    index_start_menu(db, &counter, &new_items, &updated_items, &skipped_items)?;
 
     // Index common app install locations
-    index_installed_apps(db, &counter)?;
+    index_installed_apps(db, &counter, &new_items, &updated_items, &skipped_items)?;
 
     // Index user directories (files)
-    index_user_files(db, &counter)?;
+    index_user_files(db, &counter, &new_items, &updated_items, &skipped_items)?;
 
     // Index all drives on the system
-    index_all_drives(db, &counter)?;
+    index_all_drives(db, &counter, &new_items, &updated_items, &skipped_items)?;
 
     // Clean up stale items that weren't seen this run
     let stale_count = db.cleanup_stale_items(start_time)?;
     if stale_count > 0 {
         info!("Removed {} stale items", stale_count);
+        // Update counter to reflect removals
+        let current = counter.load(Ordering::SeqCst);
+        counter.store(current.saturating_sub(stale_count), Ordering::SeqCst);
     }
 
     // Save the last indexed time
     let end_time = chrono::Utc::now().timestamp();
     let _ = db.set_last_indexed_time(end_time);
 
+    let new = new_items.load(Ordering::Relaxed);
+    let updated = updated_items.load(Ordering::Relaxed);
+    let skipped = skipped_items.load(Ordering::Relaxed);
+
+    info!(
+        "Index complete: {} new, {} updated, {} skipped, {} removed",
+        new, updated, skipped, stale_count
+    );
+
     Ok(counter.load(Ordering::Relaxed))
+}
+
+/// Get file modification time as unix timestamp
+fn get_file_mtime(path: &Path) -> Option<i64> {
+    path.metadata()
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+}
+
+/// Smart upsert - only update if file is new or modified
+fn smart_upsert(
+    db: &Database,
+    item: &IndexedItem,
+    counter: &Arc<AtomicUsize>,
+    new_items: &Arc<AtomicUsize>,
+    updated_items: &Arc<AtomicUsize>,
+    skipped_items: &Arc<AtomicUsize>,
+) -> bool {
+    let path = Path::new(&item.path);
+    let file_mtime = get_file_mtime(path).unwrap_or(0);
+
+    match db.needs_reindex(&item.path, file_mtime) {
+        Ok(true) => {
+            // File is new or modified
+            let is_new = db.get_item_indexed_time(&item.path).ok().flatten().is_none();
+            if db.upsert_item(item).is_ok() {
+                if is_new {
+                    new_items.fetch_add(1, Ordering::Relaxed);
+                    counter.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    updated_items.fetch_add(1, Ordering::Relaxed);
+                }
+                return true;
+            }
+        }
+        Ok(false) => {
+            // File unchanged, but touch it so it doesn't get cleaned up
+            skipped_items.fetch_add(1, Ordering::Relaxed);
+            // Update last_indexed timestamp to prevent cleanup
+            let mut updated_item = item.clone();
+            updated_item.last_indexed = chrono::Utc::now().timestamp();
+            let _ = db.upsert_item(&updated_item);
+        }
+        Err(_) => {}
+    }
+    false
 }
 
 /// Get all available drives on Windows
@@ -99,22 +168,34 @@ fn get_all_drives() -> Vec<PathBuf> {
 }
 
 /// Index all drives on the system
-fn index_all_drives(db: &Database, counter: &Arc<AtomicUsize>) -> Result<()> {
+fn index_all_drives(
+    db: &Database,
+    counter: &Arc<AtomicUsize>,
+    new_items: &Arc<AtomicUsize>,
+    updated_items: &Arc<AtomicUsize>,
+    skipped_items: &Arc<AtomicUsize>,
+) -> Result<()> {
     let drives = get_all_drives();
 
     info!("Found {} drives to index", drives.len());
 
     for drive in drives {
-        info!("Indexing drive: {:?}", drive);
-        index_drive(db, &drive, counter)?;
+        debug!("Indexing drive: {:?}", drive);
+        index_drive(db, &drive, counter, new_items, updated_items, skipped_items)?;
     }
 
-    info!("Indexed files from all drives");
     Ok(())
 }
 
 /// Index a single drive
-fn index_drive(db: &Database, drive: &Path, counter: &Arc<AtomicUsize>) -> Result<()> {
+fn index_drive(
+    db: &Database,
+    drive: &Path,
+    counter: &Arc<AtomicUsize>,
+    new_items: &Arc<AtomicUsize>,
+    updated_items: &Arc<AtomicUsize>,
+    skipped_items: &Arc<AtomicUsize>,
+) -> Result<()> {
     // Get immediate subdirectories of the drive
     let entries = match std::fs::read_dir(drive) {
         Ok(entries) => entries,
@@ -140,7 +221,6 @@ fn index_drive(db: &Database, drive: &Path, counter: &Arc<AtomicUsize>) -> Resul
 
         // Skip excluded root folders
         if EXCLUDED_ROOT_FOLDERS.iter().any(|f| folder_name.eq_ignore_ascii_case(f)) {
-            debug!("Skipping excluded root folder: {:?}", path);
             continue;
         }
 
@@ -149,16 +229,21 @@ fn index_drive(db: &Database, drive: &Path, counter: &Arc<AtomicUsize>) -> Resul
             continue;
         }
 
-        // Index this directory with appropriate depth
-        // Use depth 5 to find files in nested project structures
-        index_directory(db, &path, 5, &[], counter)?;
+        // Index this directory with deep depth for thorough scanning
+        index_directory(db, &path, 15, &[], counter, new_items, updated_items, skipped_items)?;
     }
 
     Ok(())
 }
 
 /// Index Start Menu shortcuts
-fn index_start_menu(db: &Database, counter: &Arc<AtomicUsize>) -> Result<()> {
+fn index_start_menu(
+    db: &Database,
+    counter: &Arc<AtomicUsize>,
+    new_items: &Arc<AtomicUsize>,
+    updated_items: &Arc<AtomicUsize>,
+    skipped_items: &Arc<AtomicUsize>,
+) -> Result<()> {
     let start_menu_paths = get_start_menu_paths();
 
     for start_menu in start_menu_paths {
@@ -178,9 +263,7 @@ fn index_start_menu(db: &Database, counter: &Arc<AtomicUsize>) -> Result<()> {
             }
 
             if let Some(item) = process_start_menu_item(path) {
-                if db.upsert_item(&item).is_ok() {
-                    counter.fetch_add(1, Ordering::Relaxed);
-                }
+                smart_upsert(db, &item, counter, new_items, updated_items, skipped_items);
             }
         }
     }
@@ -210,7 +293,13 @@ fn get_start_menu_paths() -> Vec<PathBuf> {
 }
 
 /// Index installed applications in common locations
-fn index_installed_apps(db: &Database, counter: &Arc<AtomicUsize>) -> Result<()> {
+fn index_installed_apps(
+    db: &Database,
+    counter: &Arc<AtomicUsize>,
+    new_items: &Arc<AtomicUsize>,
+    updated_items: &Arc<AtomicUsize>,
+    skipped_items: &Arc<AtomicUsize>,
+) -> Result<()> {
     // Common app install paths
     let app_paths: Vec<PathBuf> = vec![
         PathBuf::from("C:\\Program Files"),
@@ -232,7 +321,7 @@ fn index_installed_apps(db: &Database, counter: &Arc<AtomicUsize>) -> Result<()>
 
         for dir in user_app_dirs {
             if dir.exists() {
-                index_app_directory(db, &dir, 3, counter)?;
+                index_app_directory(db, &dir, 3, counter, new_items, updated_items, skipped_items)?;
             }
         }
     }
@@ -240,7 +329,7 @@ fn index_installed_apps(db: &Database, counter: &Arc<AtomicUsize>) -> Result<()>
     // Scan Program Files (limited depth to find main executables)
     for app_path in app_paths {
         if app_path.exists() {
-            index_app_directory(db, &app_path, 2, counter)?;
+            index_app_directory(db, &app_path, 2, counter, new_items, updated_items, skipped_items)?;
         }
     }
 
@@ -249,7 +338,15 @@ fn index_installed_apps(db: &Database, counter: &Arc<AtomicUsize>) -> Result<()>
 }
 
 /// Index executables in an app directory
-fn index_app_directory(db: &Database, dir: &Path, max_depth: usize, counter: &Arc<AtomicUsize>) -> Result<()> {
+fn index_app_directory(
+    db: &Database,
+    dir: &Path,
+    max_depth: usize,
+    counter: &Arc<AtomicUsize>,
+    new_items: &Arc<AtomicUsize>,
+    updated_items: &Arc<AtomicUsize>,
+    skipped_items: &Arc<AtomicUsize>,
+) -> Result<()> {
     for entry in WalkDir::new(dir)
         .max_depth(max_depth)
         .follow_links(false)
@@ -289,9 +386,7 @@ fn index_app_directory(db: &Database, dir: &Path, max_depth: usize, counter: &Ar
                     }
 
                     let item = IndexedItem::new_app(name, path.to_string_lossy().to_string());
-                    if db.upsert_item(&item).is_ok() {
-                        counter.fetch_add(1, Ordering::Relaxed);
-                    }
+                    smart_upsert(db, &item, counter, new_items, updated_items, skipped_items);
                 }
             }
         }
@@ -358,33 +453,39 @@ fn process_start_menu_item(path: &Path) -> Option<IndexedItem> {
 }
 
 /// Index user files (Documents, Downloads, Desktop, and more)
-fn index_user_files(db: &Database, counter: &Arc<AtomicUsize>) -> Result<()> {
+fn index_user_files(
+    db: &Database,
+    counter: &Arc<AtomicUsize>,
+    new_items: &Arc<AtomicUsize>,
+    updated_items: &Arc<AtomicUsize>,
+    skipped_items: &Arc<AtomicUsize>,
+) -> Result<()> {
     if let Some(userprofile) = std::env::var_os("USERPROFILE") {
         let userprofile = PathBuf::from(userprofile);
 
         // Desktop (excluding .lnk which are apps)
-        index_directory(db, &userprofile.join("Desktop"), 2, &["lnk"], counter)?;
+        index_directory(db, &userprofile.join("Desktop"), 10, &["lnk"], counter, new_items, updated_items, skipped_items)?;
 
-        // Documents (deeper scan)
-        index_directory(db, &userprofile.join("Documents"), 4, &[], counter)?;
+        // Documents (deep scan)
+        index_directory(db, &userprofile.join("Documents"), 10, &[], counter, new_items, updated_items, skipped_items)?;
 
         // Downloads
-        index_directory(db, &userprofile.join("Downloads"), 2, &[], counter)?;
+        index_directory(db, &userprofile.join("Downloads"), 5, &[], counter, new_items, updated_items, skipped_items)?;
 
         // Pictures
-        index_directory(db, &userprofile.join("Pictures"), 3, &[], counter)?;
+        index_directory(db, &userprofile.join("Pictures"), 8, &[], counter, new_items, updated_items, skipped_items)?;
 
         // Videos
-        index_directory(db, &userprofile.join("Videos"), 2, &[], counter)?;
+        index_directory(db, &userprofile.join("Videos"), 5, &[], counter, new_items, updated_items, skipped_items)?;
 
         // Music
-        index_directory(db, &userprofile.join("Music"), 2, &[], counter)?;
+        index_directory(db, &userprofile.join("Music"), 5, &[], counter, new_items, updated_items, skipped_items)?;
 
         // Common project directories
         for proj_dir in &["Projects", "Code", "Development", "dev", "repos", "src"] {
             let proj_path = userprofile.join(proj_dir);
             if proj_path.exists() {
-                index_directory(db, &proj_path, 3, &[], counter)?;
+                index_directory(db, &proj_path, 10, &[], counter, new_items, updated_items, skipped_items)?;
             }
         }
     }
@@ -400,6 +501,9 @@ fn index_directory(
     max_depth: usize,
     exclude_extensions: &[&str],
     counter: &Arc<AtomicUsize>,
+    new_items: &Arc<AtomicUsize>,
+    updated_items: &Arc<AtomicUsize>,
+    skipped_items: &Arc<AtomicUsize>,
 ) -> Result<()> {
     if !dir.exists() {
         return Ok(());
@@ -456,9 +560,7 @@ fn index_directory(
 
         if let Some(name) = name {
             let item = IndexedItem::new_file(name, path.to_string_lossy().to_string());
-            if db.upsert_item(&item).is_ok() {
-                counter.fetch_add(1, Ordering::Relaxed);
-            }
+            smart_upsert(db, &item, counter, new_items, updated_items, skipped_items);
         }
     }
 

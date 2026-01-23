@@ -21,6 +21,19 @@ impl TrayStatus {
         }
     }
 
+    /// Format a number with thousand separators (e.g., 38304 -> "38,304")
+    pub fn format_number(n: usize) -> String {
+        let s = n.to_string();
+        let mut result = String::new();
+        for (i, c) in s.chars().rev().enumerate() {
+            if i > 0 && i % 3 == 0 {
+                result.push(',');
+            }
+            result.push(c);
+        }
+        result.chars().rev().collect()
+    }
+
     pub fn set_indexing(&self, indexing: bool) {
         self.is_indexing.store(indexing, Ordering::SeqCst);
     }
@@ -52,16 +65,17 @@ impl TrayStatus {
         let count = self.indexed_count.load(Ordering::SeqCst);
         let indexing = self.is_indexing.load(Ordering::SeqCst);
         let last_time = self.last_indexed_time.load(Ordering::SeqCst);
+        let count_str = Self::format_number(count);
 
         if indexing {
-            format!("Lumen - Indexing... ({} items)\nPress Ctrl+Space to search", count)
+            format!("Lumen - Indexing... ({} items)\nPress Ctrl+Space to search", count_str)
         } else if count > 0 {
             let time_str = if last_time > 0 {
                 format!(" ({})", Self::format_relative_time(last_time))
             } else {
                 String::new()
             };
-            format!("Lumen - {} items indexed{}\nPress Ctrl+Space to search", count, time_str)
+            format!("Lumen - {} items indexed{}\nPress Ctrl+Space to search", count_str, time_str)
         } else {
             "Lumen - Press Ctrl+Space to search".to_string()
         }
@@ -271,10 +285,11 @@ pub fn run_tray(running: Arc<AtomicBool>, status: Arc<TrayStatus>) -> Result<()>
             // Update status menu item text
             let count = status.indexed_count.load(Ordering::SeqCst);
             let indexing = status.is_indexing.load(Ordering::SeqCst);
+            let count_str = TrayStatus::format_number(count);
             let status_text = if indexing {
-                format!("Indexing... ({} items)", count)
+                format!("Indexing... ({} items)", count_str)
             } else {
-                format!("{} items indexed", count)
+                format!("{} items indexed", count_str)
             };
             status_item.set_text(&status_text);
 

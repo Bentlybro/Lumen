@@ -231,4 +231,31 @@ impl Database {
             None => Ok(None),
         }
     }
+
+    /// Check if a file path exists in the database and when it was last indexed
+    pub fn get_item_indexed_time(&self, path: &str) -> Result<Option<i64>> {
+        let result = self
+            .conn
+            .query_row(
+                "SELECT last_indexed FROM items WHERE path = ?1",
+                [path],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(result)
+    }
+
+    /// Check if we should re-index a file based on its modification time
+    pub fn needs_reindex(&self, path: &str, file_mtime: i64) -> Result<bool> {
+        match self.get_item_indexed_time(path)? {
+            Some(last_indexed) => Ok(file_mtime > last_indexed),
+            None => Ok(true), // New file, needs indexing
+        }
+    }
+
+    /// Delete a single item by path
+    pub fn delete_item(&self, path: &str) -> Result<bool> {
+        let deleted = self.conn.execute("DELETE FROM items WHERE path = ?1", [path])?;
+        Ok(deleted > 0)
+    }
 }
