@@ -1,5 +1,5 @@
 use anyhow::Result;
-use log::{debug, info};
+use log::{debug, info, warn};
 use lumen_core::{Database, IndexedItem};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -8,7 +8,8 @@ use walkdir::WalkDir;
 /// File extensions to exclude from indexing
 const EXCLUDED_EXTENSIONS: &[&str] = &[
     "dll", "sys", "ini", "log", "tmp", "bak", "cache", "dat", "db", "pdb", "lib", "obj", "o",
-    "lock", "gitignore", "gitattributes", "DS_Store", "thumbs",
+    "lock", "gitignore", "gitattributes", "DS_Store", "thumbs", "etl", "evtx", "mui",
+    "nls", "mof", "cat", "mum", "manifest", "wim", "efi", "msi", "cab", "msp",
 ];
 
 /// File extensions for applications
@@ -16,9 +17,24 @@ const APP_EXTENSIONS: &[&str] = &["exe", "lnk", "msc", "bat", "cmd", "ps1"];
 
 /// Folders to skip during indexing
 const EXCLUDED_FOLDERS: &[&str] = &[
+    // Dev folders
     "node_modules", ".git", ".svn", "__pycache__", ".cache", "cache",
-    "AppData", "Application Data", "$Recycle.Bin", "Windows",
-    ".vscode", ".idea", "target", "build", "dist", "bin", "obj",
+    ".vscode", ".idea", "target", "build", "dist", "bin", "obj", ".npm", ".cargo",
+    ".rustup", ".nuget", "packages", "vendor", ".gradle", ".m2",
+    // Windows system folders
+    "Windows", "$Recycle.Bin", "System Volume Information", "Recovery",
+    "PerfLogs", "MSOCache", "$WinREAgent", "ProgramData", "Config.Msi",
+    // App data (too much junk)
+    "AppData", "Application Data", "Local Settings",
+    // Other
+    "All Users", "Default", "Default User", "Public",
+];
+
+/// Root folders to skip on drives (these are usually system folders)
+const EXCLUDED_ROOT_FOLDERS: &[&str] = &[
+    "Windows", "$Recycle.Bin", "System Volume Information", "Recovery",
+    "PerfLogs", "MSOCache", "$WinREAgent", "ProgramData", "Config.Msi",
+    "Program Files", "Program Files (x86)", "Users",
 ];
 
 /// Run the indexer and return the number of items indexed
@@ -35,6 +51,9 @@ pub fn run_indexer(db: &Database) -> Result<usize> {
     // Index user directories (files)
     indexed_count += index_user_files(db)?;
 
+    // Index all drives on the system
+    indexed_count += index_all_drives(db)?;
+
     // Clean up stale items that weren't seen this run
     let stale_count = db.cleanup_stale_items(start_time)?;
     if stale_count > 0 {
@@ -46,6 +65,97 @@ pub fn run_indexer(db: &Database) -> Result<usize> {
     let _ = db.set_last_indexed_time(end_time);
 
     Ok(indexed_count)
+}
+
+/// Get all available drives on Windows
+#[cfg(windows)]
+fn get_all_drives() -> Vec<PathBuf> {
+    let mut drives = Vec::new();
+
+    // Check drives A-Z
+    for letter in b'A'..=b'Z' {
+        let drive_path = format!("{}:\\", letter as char);
+        let path = PathBuf::from(&drive_path);
+
+        // Check if drive exists and is accessible
+        if path.exists() {
+            drives.push(path);
+        }
+    }
+
+    drives
+}
+
+#[cfg(not(windows))]
+fn get_all_drives() -> Vec<PathBuf> {
+    // On Unix, just return common mount points
+    vec![
+        PathBuf::from("/home"),
+        PathBuf::from("/mnt"),
+        PathBuf::from("/media"),
+    ]
+}
+
+/// Index all drives on the system
+fn index_all_drives(db: &Database) -> Result<usize> {
+    let mut count = 0;
+    let drives = get_all_drives();
+
+    info!("Found {} drives to index", drives.len());
+
+    for drive in drives {
+        info!("Indexing drive: {:?}", drive);
+        count += index_drive(db, &drive)?;
+    }
+
+    info!("Indexed {} files from all drives", count);
+    Ok(count)
+}
+
+/// Index a single drive
+fn index_drive(db: &Database, drive: &Path) -> Result<usize> {
+    let mut count = 0;
+
+    // Get immediate subdirectories of the drive
+    let entries = match std::fs::read_dir(drive) {
+        Ok(entries) => entries,
+        Err(e) => {
+            warn!("Cannot read drive {:?}: {}", drive, e);
+            return Ok(0);
+        }
+    };
+
+    for entry in entries.filter_map(|e| e.ok()) {
+        let path = entry.path();
+
+        // Skip if not a directory
+        if !path.is_dir() {
+            continue;
+        }
+
+        // Get folder name
+        let folder_name = match path.file_name().and_then(|n| n.to_str()) {
+            Some(name) => name,
+            None => continue,
+        };
+
+        // Skip excluded root folders
+        if EXCLUDED_ROOT_FOLDERS.iter().any(|f| folder_name.eq_ignore_ascii_case(f)) {
+            debug!("Skipping excluded root folder: {:?}", path);
+            continue;
+        }
+
+        // Skip hidden folders (starting with $)
+        if folder_name.starts_with('$') || folder_name.starts_with('.') {
+            continue;
+        }
+
+        // Index this directory with appropriate depth
+        // Use depth 5 to find files in nested project structures
+        count += index_directory(db, &path, 5, &[])?;
+    }
+
+    Ok(count)
 }
 
 /// Index Start Menu shortcuts
