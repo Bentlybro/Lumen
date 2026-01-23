@@ -184,40 +184,6 @@ fn set_startup_enabled(_enabled: bool) {
     // Not implemented for non-Windows
 }
 
-/// Launch lumen-ui
-#[cfg(windows)]
-fn launch_lumen_ui() {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
-    const CREATE_NO_WINDOW: u32 = 0x08000000;
-    const DETACHED_PROCESS: u32 = 0x00000008;
-
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            let ui_path = exe_dir.join("lumen-ui.exe");
-            if ui_path.exists() {
-                let _ = Command::new(&ui_path)
-                    .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-                    .spawn();
-                info!("Launched lumen-ui");
-            }
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn launch_lumen_ui() {
-    use std::process::Command;
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            let ui_path = exe_dir.join("lumen-ui");
-            if ui_path.exists() {
-                let _ = Command::new(&ui_path).spawn();
-            }
-        }
-    }
-}
-
 /// Pump Windows messages (required for tray menu to work)
 #[cfg(windows)]
 fn pump_windows_messages() {
@@ -296,11 +262,11 @@ pub fn run_tray(running: Arc<AtomicBool>, status: Arc<TrayStatus>) -> Result<()>
             last_tooltip = new_tooltip;
         }
 
-        // Handle tray icon double-click
+        // Handle tray icon double-click - signal UI to show
         if let Ok(event) = tray_channel.try_recv() {
             if let TrayIconEvent::DoubleClick { .. } = event {
-                info!("Tray double-clicked, launching UI");
-                launch_lumen_ui();
+                info!("Tray double-clicked, signaling UI to show");
+                lumen_core::signal_show_ui();
             }
         }
 

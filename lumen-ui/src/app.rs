@@ -474,6 +474,12 @@ impl eframe::App for LumenApp {
             self.toggle_visibility();
         }
 
+        // Check for external signal to show UI (from tray double-click)
+        if lumen_core::check_show_signal() {
+            info!("Show signal received from tray");
+            self.show();
+        }
+
         // Periodically refresh the last indexed time (every 30 seconds)
         if self.last_status_check.elapsed() > std::time::Duration::from_secs(30) {
             self.refresh_last_indexed_time();
