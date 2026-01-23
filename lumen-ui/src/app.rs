@@ -457,7 +457,7 @@ impl LumenApp {
         // Keyboard hints at the very bottom
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
             ui.label(
-                RichText::new("↑↓ Navigate  •  Enter Open  •  Ctrl+Enter Folder  •  Ctrl+C Copy  •  Esc Close")
+                RichText::new("Up/Down Navigate  |  Enter Open  |  Ctrl+Enter Folder  |  Ctrl+C Copy  |  Esc Close")
                     .color(egui::Color32::from_gray(90))
                     .size(10.0),
             );

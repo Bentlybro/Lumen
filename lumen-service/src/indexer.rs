@@ -39,11 +39,6 @@ const EXCLUDED_ROOT_FOLDERS: &[&str] = &[
     "Program Files", "Program Files (x86)", "Users",
 ];
 
-/// Run the indexer and return the number of items indexed
-pub fn run_indexer(db: &Database) -> Result<usize> {
-    run_indexer_with_progress(db, None)
-}
-
 /// Run the indexer with optional live progress counter
 pub fn run_indexer_with_progress(db: &Database, progress: Option<Arc<AtomicUsize>>) -> Result<usize> {
     let start_time = chrono::Utc::now().timestamp();
