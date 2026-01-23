@@ -204,6 +204,24 @@ fn launch_lumen_ui() {
     }
 }
 
+/// Pump Windows messages (required for tray menu to work)
+#[cfg(windows)]
+fn pump_windows_messages() {
+    use winapi::um::winuser::{DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE};
+    unsafe {
+        let mut msg: MSG = std::mem::zeroed();
+        while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn pump_windows_messages() {
+    // No-op on non-Windows
+}
+
 /// Run the system tray
 pub fn run_tray(running: Arc<AtomicBool>, status: Arc<TrayStatus>) -> Result<()> {
     // Create menu
@@ -228,7 +246,7 @@ pub fn run_tray(running: Arc<AtomicBool>, status: Arc<TrayStatus>) -> Result<()>
 
     // Create tray icon
     let icon = create_icon();
-    let tray = TrayIconBuilder::new()
+    let _tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip("Lumen - Press Ctrl+Space to search")
         .with_icon(icon)
@@ -242,10 +260,13 @@ pub fn run_tray(running: Arc<AtomicBool>, status: Arc<TrayStatus>) -> Result<()>
     let mut last_tooltip = String::new();
 
     loop {
+        // Pump Windows messages - required for tray menu to work!
+        pump_windows_messages();
+
         // Update tooltip if status changed
         let new_tooltip = status.get_tooltip();
         if new_tooltip != last_tooltip {
-            let _ = tray.set_tooltip(Some(&new_tooltip));
+            let _ = _tray.set_tooltip(Some(&new_tooltip));
 
             // Update status menu item text
             let count = status.indexed_count.load(Ordering::SeqCst);
@@ -269,20 +290,46 @@ pub fn run_tray(running: Arc<AtomicBool>, status: Arc<TrayStatus>) -> Result<()>
         }
 
         // Handle menu events
-        if let Ok(event) = menu_channel.recv_timeout(std::time::Duration::from_millis(100)) {
+        if let Ok(event) = menu_channel.try_recv() {
             if event.id == reindex_id {
                 info!("Reindex requested");
-                status.set_indexing(true);
-                if let Ok(db) = lumen_core::Database::open_default() {
-                    match crate::indexer::run_indexer(&db) {
-                        Ok(count) => {
-                            info!("Reindexed {} items", count);
-                            status.set_count(count);
+                // Run reindex in background thread so tray stays responsive
+                if !status.is_indexing.load(Ordering::SeqCst) {
+                    let status_bg = status.clone();
+                    std::thread::spawn(move || {
+                        status_bg.set_indexing(true);
+                        status_bg.indexed_count.store(0, Ordering::SeqCst); // Reset counter
+                        if let Ok(db) = lumen_core::Database::open_default() {
+                            // Use the status counter directly for live updates
+                            let progress = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                            let progress_clone = progress.clone();
+                            let status_updater = status_bg.clone();
+
+                            // Spawn a thread to update status periodically
+                            let updater_handle = std::thread::spawn(move || {
+                                while status_updater.is_indexing.load(Ordering::SeqCst) {
+                                    let count = progress_clone.load(Ordering::Relaxed);
+                                    status_updater.indexed_count.store(count, Ordering::SeqCst);
+                                    std::thread::sleep(std::time::Duration::from_millis(250));
+                                }
+                            });
+
+                            match crate::indexer::run_indexer_with_progress(&db, Some(progress)) {
+                                Ok(count) => {
+                                    info!("Reindexed {} items", count);
+                                    status_bg.set_count(count);
+                                }
+                                Err(e) => log::error!("Reindex error: {}", e),
+                            }
+                            status_bg.set_indexing(false);
+                            let _ = updater_handle.join();
+                        } else {
+                            status_bg.set_indexing(false);
                         }
-                        Err(e) => log::error!("Reindex error: {}", e),
-                    }
+                    });
+                } else {
+                    info!("Reindex already in progress, skipping");
                 }
-                status.set_indexing(false);
             } else if event.id == startup_id {
                 let new_state = startup_item.is_checked();
                 info!("Startup toggled: {}", new_state);
@@ -298,6 +345,9 @@ pub fn run_tray(running: Arc<AtomicBool>, status: Arc<TrayStatus>) -> Result<()>
         if !running.load(Ordering::Relaxed) {
             break;
         }
+
+        // Small sleep to avoid busy-waiting
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
 
     Ok(())

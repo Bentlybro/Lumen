@@ -107,15 +107,18 @@ Lumen consists of two processes:
 - Program Files executables
 - User-installed apps (Discord, Spotify, etc.)
 
-**Files:**
+**Files (All Drives):**
+- All connected drives (C:, D:, E:, etc.)
 - Documents, Downloads, Desktop
 - Pictures, Videos, Music
-- Common project directories (Projects, Code, dev, repos)
+- Project directories and personal folders
 
 **Excluded:**
-- System files (.dll, .sys, .log)
-- Hidden files and folders
-- node_modules, .git, build directories
+- Windows system folders
+- Program Files (apps indexed separately)
+- System files (.dll, .sys, .msi, etc.)
+- Hidden files and folders (starting with . or $)
+- Dev folders: node_modules, .git, target, build, etc.
 
 ## Configuration
 

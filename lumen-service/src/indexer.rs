@@ -3,6 +3,8 @@ use log::{debug, info, warn};
 use lumen_core::{Database, IndexedItem};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use walkdir::WalkDir;
 
 /// File extensions to exclude from indexing
@@ -39,20 +41,25 @@ const EXCLUDED_ROOT_FOLDERS: &[&str] = &[
 
 /// Run the indexer and return the number of items indexed
 pub fn run_indexer(db: &Database) -> Result<usize> {
+    run_indexer_with_progress(db, None)
+}
+
+/// Run the indexer with optional live progress counter
+pub fn run_indexer_with_progress(db: &Database, progress: Option<Arc<AtomicUsize>>) -> Result<usize> {
     let start_time = chrono::Utc::now().timestamp();
-    let mut indexed_count = 0;
+    let counter = progress.unwrap_or_else(|| Arc::new(AtomicUsize::new(0)));
 
     // Index Start Menu shortcuts (apps)
-    indexed_count += index_start_menu(db)?;
+    index_start_menu(db, &counter)?;
 
     // Index common app install locations
-    indexed_count += index_installed_apps(db)?;
+    index_installed_apps(db, &counter)?;
 
     // Index user directories (files)
-    indexed_count += index_user_files(db)?;
+    index_user_files(db, &counter)?;
 
     // Index all drives on the system
-    indexed_count += index_all_drives(db)?;
+    index_all_drives(db, &counter)?;
 
     // Clean up stale items that weren't seen this run
     let stale_count = db.cleanup_stale_items(start_time)?;
@@ -64,7 +71,7 @@ pub fn run_indexer(db: &Database) -> Result<usize> {
     let end_time = chrono::Utc::now().timestamp();
     let _ = db.set_last_indexed_time(end_time);
 
-    Ok(indexed_count)
+    Ok(counter.load(Ordering::Relaxed))
 }
 
 /// Get all available drives on Windows
@@ -97,31 +104,28 @@ fn get_all_drives() -> Vec<PathBuf> {
 }
 
 /// Index all drives on the system
-fn index_all_drives(db: &Database) -> Result<usize> {
-    let mut count = 0;
+fn index_all_drives(db: &Database, counter: &Arc<AtomicUsize>) -> Result<()> {
     let drives = get_all_drives();
 
     info!("Found {} drives to index", drives.len());
 
     for drive in drives {
         info!("Indexing drive: {:?}", drive);
-        count += index_drive(db, &drive)?;
+        index_drive(db, &drive, counter)?;
     }
 
-    info!("Indexed {} files from all drives", count);
-    Ok(count)
+    info!("Indexed files from all drives");
+    Ok(())
 }
 
 /// Index a single drive
-fn index_drive(db: &Database, drive: &Path) -> Result<usize> {
-    let mut count = 0;
-
+fn index_drive(db: &Database, drive: &Path, counter: &Arc<AtomicUsize>) -> Result<()> {
     // Get immediate subdirectories of the drive
     let entries = match std::fs::read_dir(drive) {
         Ok(entries) => entries,
         Err(e) => {
             warn!("Cannot read drive {:?}: {}", drive, e);
-            return Ok(0);
+            return Ok(());
         }
     };
 
@@ -152,15 +156,14 @@ fn index_drive(db: &Database, drive: &Path) -> Result<usize> {
 
         // Index this directory with appropriate depth
         // Use depth 5 to find files in nested project structures
-        count += index_directory(db, &path, 5, &[])?;
+        index_directory(db, &path, 5, &[], counter)?;
     }
 
-    Ok(count)
+    Ok(())
 }
 
 /// Index Start Menu shortcuts
-fn index_start_menu(db: &Database) -> Result<usize> {
-    let mut count = 0;
+fn index_start_menu(db: &Database, counter: &Arc<AtomicUsize>) -> Result<()> {
     let start_menu_paths = get_start_menu_paths();
 
     for start_menu in start_menu_paths {
@@ -181,14 +184,14 @@ fn index_start_menu(db: &Database) -> Result<usize> {
 
             if let Some(item) = process_start_menu_item(path) {
                 if db.upsert_item(&item).is_ok() {
-                    count += 1;
+                    counter.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
     }
 
-    info!("Indexed {} Start Menu items", count);
-    Ok(count)
+    info!("Indexed Start Menu items");
+    Ok(())
 }
 
 /// Get Start Menu paths
@@ -212,9 +215,7 @@ fn get_start_menu_paths() -> Vec<PathBuf> {
 }
 
 /// Index installed applications in common locations
-fn index_installed_apps(db: &Database) -> Result<usize> {
-    let mut count = 0;
-
+fn index_installed_apps(db: &Database, counter: &Arc<AtomicUsize>) -> Result<()> {
     // Common app install paths
     let app_paths: Vec<PathBuf> = vec![
         PathBuf::from("C:\\Program Files"),
@@ -236,7 +237,7 @@ fn index_installed_apps(db: &Database) -> Result<usize> {
 
         for dir in user_app_dirs {
             if dir.exists() {
-                count += index_app_directory(db, &dir, 3)?;
+                index_app_directory(db, &dir, 3, counter)?;
             }
         }
     }
@@ -244,18 +245,16 @@ fn index_installed_apps(db: &Database) -> Result<usize> {
     // Scan Program Files (limited depth to find main executables)
     for app_path in app_paths {
         if app_path.exists() {
-            count += index_app_directory(db, &app_path, 2)?;
+            index_app_directory(db, &app_path, 2, counter)?;
         }
     }
 
-    info!("Indexed {} installed apps", count);
-    Ok(count)
+    info!("Indexed installed apps");
+    Ok(())
 }
 
 /// Index executables in an app directory
-fn index_app_directory(db: &Database, dir: &Path, max_depth: usize) -> Result<usize> {
-    let mut count = 0;
-
+fn index_app_directory(db: &Database, dir: &Path, max_depth: usize, counter: &Arc<AtomicUsize>) -> Result<()> {
     for entry in WalkDir::new(dir)
         .max_depth(max_depth)
         .follow_links(false)
@@ -296,14 +295,14 @@ fn index_app_directory(db: &Database, dir: &Path, max_depth: usize) -> Result<us
 
                     let item = IndexedItem::new_app(name, path.to_string_lossy().to_string());
                     if db.upsert_item(&item).is_ok() {
-                        count += 1;
+                        counter.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
         }
     }
 
-    Ok(count)
+    Ok(())
 }
 
 /// Process a Start Menu item (shortcut)
@@ -364,41 +363,39 @@ fn process_start_menu_item(path: &Path) -> Option<IndexedItem> {
 }
 
 /// Index user files (Documents, Downloads, Desktop, and more)
-fn index_user_files(db: &Database) -> Result<usize> {
-    let mut count = 0;
-
+fn index_user_files(db: &Database, counter: &Arc<AtomicUsize>) -> Result<()> {
     if let Some(userprofile) = std::env::var_os("USERPROFILE") {
         let userprofile = PathBuf::from(userprofile);
 
         // Desktop (excluding .lnk which are apps)
-        count += index_directory(db, &userprofile.join("Desktop"), 2, &["lnk"])?;
+        index_directory(db, &userprofile.join("Desktop"), 2, &["lnk"], counter)?;
 
         // Documents (deeper scan)
-        count += index_directory(db, &userprofile.join("Documents"), 4, &[])?;
+        index_directory(db, &userprofile.join("Documents"), 4, &[], counter)?;
 
         // Downloads
-        count += index_directory(db, &userprofile.join("Downloads"), 2, &[])?;
+        index_directory(db, &userprofile.join("Downloads"), 2, &[], counter)?;
 
         // Pictures
-        count += index_directory(db, &userprofile.join("Pictures"), 3, &[])?;
+        index_directory(db, &userprofile.join("Pictures"), 3, &[], counter)?;
 
         // Videos
-        count += index_directory(db, &userprofile.join("Videos"), 2, &[])?;
+        index_directory(db, &userprofile.join("Videos"), 2, &[], counter)?;
 
         // Music
-        count += index_directory(db, &userprofile.join("Music"), 2, &[])?;
+        index_directory(db, &userprofile.join("Music"), 2, &[], counter)?;
 
         // Common project directories
         for proj_dir in &["Projects", "Code", "Development", "dev", "repos", "src"] {
             let proj_path = userprofile.join(proj_dir);
             if proj_path.exists() {
-                count += index_directory(db, &proj_path, 3, &[])?;
+                index_directory(db, &proj_path, 3, &[], counter)?;
             }
         }
     }
 
-    info!("Indexed {} user files", count);
-    Ok(count)
+    info!("Indexed user files");
+    Ok(())
 }
 
 /// Index a directory up to a certain depth
@@ -407,12 +404,12 @@ fn index_directory(
     dir: &Path,
     max_depth: usize,
     exclude_extensions: &[&str],
-) -> Result<usize> {
+    counter: &Arc<AtomicUsize>,
+) -> Result<()> {
     if !dir.exists() {
-        return Ok(0);
+        return Ok(());
     }
 
-    let mut count = 0;
     let exclude_set: HashSet<&str> = exclude_extensions.iter().copied().collect();
 
     for entry in WalkDir::new(dir)
@@ -465,10 +462,10 @@ fn index_directory(
         if let Some(name) = name {
             let item = IndexedItem::new_file(name, path.to_string_lossy().to_string());
             if db.upsert_item(&item).is_ok() {
-                count += 1;
+                counter.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
 
-    Ok(count)
+    Ok(())
 }
